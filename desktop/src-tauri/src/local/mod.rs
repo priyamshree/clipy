@@ -134,6 +134,24 @@ pub struct Status {
     pub arec_copied: bool,
 }
 
+#[derive(Serialize)]
+pub struct ListedRecording {
+    #[serde(flatten)]
+    status: Status,
+    recorded_at_ms: u64,
+}
+
+fn read_json(path: &Path) -> Value {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn recorded_at_ms(metadata: &Value, updated_at_ms: u64) -> u64 {
+    metadata["createdAtMs"].as_u64().unwrap_or(updated_at_ms)
+}
+
 /// Moments whose screenshot would not decode, one AREC capture-gap line each.
 const FRAME_GAPS: &str = "frame-gaps.json";
 
@@ -2035,7 +2053,7 @@ fn scan_local_recordings(
     busy: bool,
     now_ms: u64,
     trash: &dyn Fn(&Path) -> Result<()>,
-) -> Result<Vec<Status>> {
+) -> Result<Vec<ListedRecording>> {
     if !root.exists() {
         return Ok(Vec::new());
     }
@@ -2084,9 +2102,15 @@ fn scan_local_recordings(
             rewrite_audio_line(&dir);
         }
         row.bytes = dir_bytes(&dir);
-        rows.push(row);
+        rows.push(ListedRecording {
+            recorded_at_ms: recorded_at_ms(
+                &read_json(&dir.join("metadata.json")),
+                row.updated_at_ms,
+            ),
+            status: row,
+        });
     }
-    rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at_ms));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.recorded_at_ms));
     Ok(rows)
 }
 
@@ -2094,7 +2118,7 @@ fn trash_folder(dir: &Path) -> Result<()> {
     native(json!({"op":"trash", "directory":dir})).map(|_| ())
 }
 
-fn sweep<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<Status>> {
+fn sweep<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<ListedRecording>> {
     let busy = app.state::<LocalState>().busy.load(Ordering::SeqCst);
     scan_local_recordings(&root(app)?, busy, now_ms()?, &trash_folder)
 }
@@ -2114,7 +2138,7 @@ pub fn sweep_on_launch<R: Runtime>(app: &AppHandle<R>) {
 }
 
 #[tauri::command]
-pub async fn list_local_recordings(app: AppHandle) -> Result<Vec<Status>, String> {
+pub async fn list_local_recordings(app: AppHandle) -> Result<Vec<ListedRecording>, String> {
     // The panel polls this, and a pass stats every file, so keep it off the
     // main thread.
     tauri::async_runtime::spawn_blocking(move || sweep(&app))
@@ -3080,7 +3104,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(trashed.borrow().as_slice(), &[expired]);
-        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        let ids: Vec<_> = rows.iter().map(|row| row.status.id.as_str()).collect();
         assert_eq!(
             ids,
             [
@@ -3089,18 +3113,46 @@ mod tests {
             ]
         );
         // A pinned recording never expires, however old it is.
-        assert!(rows[1].kept && rows[1].expires_at_ms.is_none());
-        assert_eq!(rows[0].expires_at_ms, Some(now - 1000 + LOCAL_RETENTION_MS));
+        assert!(rows[1].status.kept && rows[1].status.expires_at_ms.is_none());
+        assert_eq!(
+            rows[0].status.expires_at_ms,
+            Some(now - 1000 + LOCAL_RETENTION_MS)
+        );
         // Listing reclaims folders finished by older builds and corrects their
         // document, so a listed size is the size after reclaim.
         assert!(!fresh.join("audio").exists());
         assert!(std::fs::read_to_string(fresh.join("recording.arec"))
             .unwrap()
             .contains(AUDIO_RECLAIMED));
-        assert_eq!(rows[0].bytes, dir_bytes(&fresh));
-        assert!(rows[0].bytes > 1000 && rows[0].bytes < 2000);
+        assert_eq!(rows[0].status.bytes, dir_bytes(&fresh));
+        assert!(rows[0].status.bytes > 1000 && rows[0].status.bytes < 2000);
         // The recorded path is ignored in favour of the folder actually found.
-        assert_eq!(rows[0].directory, fresh);
+        assert_eq!(rows[0].status.directory, fresh);
+    }
+
+    #[test]
+    fn library_orders_by_recording_date_and_expires_by_status_date() {
+        let root = tempfile::tempdir().unwrap();
+        let retried = ready_recording(root.path(), "retried", 3000);
+        ready_recording(root.path(), "legacy", 2000);
+        write_json(
+            &retried.join("metadata.json"),
+            &json!({"createdAtMs": 1000}),
+        )
+        .unwrap();
+
+        let rows =
+            scan_local_recordings(root.path(), false, 3000, &|_| panic!("unexpected expiry"))
+                .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status.id, "legacy");
+        assert_eq!(rows[0].recorded_at_ms, 2000);
+        assert_eq!(rows[1].status.id, "retried");
+        assert_eq!(rows[1].recorded_at_ms, 1000);
+        assert_eq!(
+            rows[1].status.expires_at_ms,
+            Some(3000 + LOCAL_RETENTION_MS)
+        );
     }
 
     #[test]
@@ -3118,7 +3170,7 @@ mod tests {
         .unwrap();
         // Still listed, still past its expiry: the next idle pass takes it.
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].expires_at_ms.is_some_and(|at| at < now));
+        assert!(rows[0].status.expires_at_ms.is_some_and(|at| at < now));
         assert!(expired.join("recording.mp4").exists());
     }
 
