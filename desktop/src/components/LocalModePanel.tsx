@@ -11,7 +11,7 @@ type LocalRecording = {
   message: string;
   directory: string;
   arec_path: string | null;
-  updated_at_ms?: number;
+  recorded_at_ms: number;
   bytes: number;
   kept: boolean;
   expires_at_ms: number | null;
@@ -102,7 +102,7 @@ export default function LocalModePanel({ signedIn, listAll = false }: { signedIn
         <p className="shrink-0 text-ink-secondary">{formatBytes(row.bytes)}</p>
       </div>
       <p className="text-ink-secondary">
-        {showAll && row.updated_at_ms && `${format.dateTime(new Date(row.updated_at_ms), { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} · `}
+        {showAll && row.recorded_at_ms > 0 && `${format.dateTime(new Date(row.recorded_at_ms), { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} · `}
         {formatExpiry(t, row)}
       </p>
       {row.stage !== "ready" && <p className="mt-1 text-ink-secondary">{row.stage === "failed" ? row.message : t("preparing")}</p>}
